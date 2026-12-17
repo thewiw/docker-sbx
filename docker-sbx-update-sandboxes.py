@@ -101,6 +101,8 @@ def usage_text() -> str:
             "  SBX_TIMEOUT=120        seconds allowed per query call",
             "  SBX_EXEC_FLAGS=-ti     force exec flags instead of auto-detection",
             "  SBX_LS_CMD='...'       custom listing command (names on stdout)",
+            "  APT_LOCK_TIMEOUT=120   seconds to wait for another apt/dpkg to release",
+            "                         the apt lock before running apt (0 = no wait)",
             "  APT_CHAIN='...'        custom in-sandbox command chain",
             "  APT=apt-get|apt        package manager",
             "  SUDO='sudo'            or 'sudo -n' to never prompt (fails fast instead)",
@@ -135,6 +137,7 @@ class Config:
         self.apt = env.get("APT", "apt-get")  # script-friendly; 'apt' also works
         self.sudo = env.get("SUDO", "sudo")  # sandbox agents are unprivileged; apt needs root
         self.sbx_timeout = env.get("SBX_TIMEOUT", "120")  # queries only
+        self.apt_lock_timeout = env.get("APT_LOCK_TIMEOUT", "120")
         self.sbx_ls_cmd = env.get("SBX_LS_CMD", "")
         self.sbx_exec_flags = env.get("SBX_EXEC_FLAGS", "")
         self.apt_chain = env.get("APT_CHAIN", "")
@@ -227,6 +230,47 @@ APT_CHAIN_TEMPLATE = (
     "$SUDO DEBIAN_FRONTEND=noninteractive $APT -y autoremove"
 )
 
+# The sandbox runs `apt-get update` in the background on every boot (its own
+# /etc/durable-startup.d/001-startup-claude/001-cmd.sh), and a stopped sandbox is
+# started by the first `sbx exec` - the same exec that runs this chain. The two
+# apt runs race for /var/lib/apt/lists/lock, and apt gives up on a held lock
+# immediately: `DPkg::Lock::Timeout` only covers dpkg's own locks, not the lists
+# lock (verified on apt 3.2, where a held lists lock still fails within a second
+# with that option set). So wait for the holder to finish first.
+#
+# /proc/locks lists every held lock as "<major>:<minor>:<inode>", which is what
+# stat reports as the file's device and inode; matching all three avoids treating
+# an unrelated lock on another filesystem that happens to reuse the inode number
+# as the apt lock. fuser(1)/lsof(1) are not used: as the unprivileged agent they
+# cannot see a root process's descriptors (verified - they report a lock held by
+# root as absent), while /proc/locks is world-readable. Polling is preferred to
+# running apt and retrying when it reports the lock: the failure would have to be
+# parsed out of apt's output.
+APT_LOCK_WAIT_TEMPLATE = """\
+apt_locks_held() {
+  for lf in /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock; do
+    [ -e "$lf" ] || continue
+    set -- $(stat -c '%D %i' "$lf" 2>/dev/null)
+    [ "$#" -eq 2 ] || continue
+    dev=$((0x$1))
+    key=$(printf '%02x:%02x:%s' $(( (dev >> 8) & 4095 )) $(( (dev & 255) | ((dev >> 12) & 4095 << 8) )) "$2")
+    grep -q " $key " /proc/locks 2>/dev/null && return 0
+  done
+  return 1
+}
+if apt_locks_held; then
+  echo '==> system: waiting for the apt lock (another apt/dpkg is running)'
+  waited=0
+  while apt_locks_held; do
+    if [ "$waited" -ge __TIMEOUT__ ]; then
+      echo '==> system: apt lock still held after __TIMEOUT__s; running apt anyway'
+      break
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+fi"""
+
 # Claude Code is not on PATH in a non-login `sbx exec` (the sandbox template
 # exports ~/.local/bin from its startup hook), so the binary is resolved the same
 # way docker-sbx-create-sandbox.py's readiness probe does it: by testing the
@@ -286,6 +330,30 @@ def select_modules(requested):
     return [name for name in MODULES if name in wanted]
 
 
+def lock_timeout_seconds(raw: str) -> int:
+    """APT_LOCK_TIMEOUT as a whole number of seconds; 0 disables the wait.
+
+    The value is interpolated into the in-sandbox shell command, so it is
+    validated as ASCII digits rather than trusted: anything else would change
+    the command that runs.
+    """
+    text = str(raw).strip()
+    if not re.fullmatch(r"[0-9]+", text):
+        raise UsageError(
+            f"APT_LOCK_TIMEOUT must be a whole number of seconds, got '{raw}'"
+        )
+    return int(text)
+
+
+def build_lock_wait(cfg: Config) -> str:
+    """The pre-apt lock wait, or '' when APT_LOCK_TIMEOUT is 0."""
+    timeout = lock_timeout_seconds(cfg.apt_lock_timeout)
+    if timeout == 0:
+        return ""
+    # Plain replacement, not %-formatting: the fragment itself contains `%i`.
+    return APT_LOCK_WAIT_TEMPLATE.replace("__TIMEOUT__", str(timeout))
+
+
 def build_apt_chain(cfg: Config) -> str:
     """The system module's command string, with $SUDO and $APT substituted.
 
@@ -307,8 +375,11 @@ def build_module_chain(cfg: Config, module: str) -> str:
     """
     if module == "system":
         # A group, so a failed `apt update` skips upgrade/autoremove rather than
-        # running them anyway. A custom APT_CHAIN is wrapped the same way.
-        return "{ " + build_apt_chain(cfg) + "; } || rc=1"
+        # running them anyway. A custom APT_CHAIN is wrapped the same way. The
+        # lock wait runs first; its own status is irrelevant.
+        group = "{ " + build_apt_chain(cfg) + "; } || rc=1"
+        wait = build_lock_wait(cfg)
+        return wait + "\n" + group if wait else group
     if module == "claude":
         return CLAUDE_MODULE
     if module == "flutter":
@@ -519,11 +590,12 @@ def main(argv=None) -> int:
         usage(sys.stdout)
         return 0
 
-    # Reject a bad SBX_TIMEOUT before the first query: it is an environment problem,
-    # not a command line one, so no usage dump - but it must not be discovered by
-    # watching every query fail one by one.
+    # Reject a bad SBX_TIMEOUT or APT_LOCK_TIMEOUT before the first query: they are
+    # environment problems, not command line ones, so no usage dump - but they must
+    # not be discovered by watching every query (or every sandbox) fail one by one.
     try:
         timeout_seconds(cfg.sbx_timeout)
+        lock_timeout_seconds(cfg.apt_lock_timeout)
     except UsageError as exc:
         print(exc, file=sys.stderr)
         return 2

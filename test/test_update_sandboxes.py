@@ -55,6 +55,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(cfg.apt, "apt-get")
         self.assertEqual(cfg.sudo, "sudo")
         self.assertEqual(cfg.sbx_timeout, "120")
+        self.assertEqual(cfg.apt_lock_timeout, "120")
         self.assertFalse(cfg.show_help)
         self.assertEqual(cfg.modules_raw, "")
         self.assertEqual(cfg.modules, list(us.MODULES))
@@ -277,6 +278,67 @@ class NameExtractionTests(unittest.TestCase):
     def test_table_skips_unicode_rule_rows(self):
         text = "NAME   ID\n─────  ──\nweb-1  abc\n"
         self.assertEqual(us.parse_table_names(text), ["web-1"])
+
+
+class AptLockWaitTests(unittest.TestCase):
+    """A started sandbox runs its own `apt-get update` in the background.
+
+    `sbx exec` is what starts a stopped sandbox, so that background apt and the
+    update chain race for /var/lib/apt/lists/lock - and apt fails immediately on
+    a held lists lock. The system module waits for the holder first.
+    """
+
+    def test_the_default_wait_is_120_seconds(self):
+        chain = us.build_update_chain(us.Config({}), ["system"])
+        self.assertIn("-ge 120", chain)
+
+    def test_the_wait_precedes_apt_and_finds_the_holder_via_proc_locks(self):
+        chain = us.build_update_chain(us.Config({}), ["system"])
+        self.assertIn("apt_locks_held", chain)
+        self.assertIn("/var/lib/apt/lists/lock", chain)
+        self.assertIn("/proc/locks", chain)
+        # Match device:inode, not inode alone: /proc/locks lists every lock, and
+        # inode numbers are only unique within a filesystem.
+        self.assertIn("%02x:%02x", chain)
+        self.assertIn("%D %i", chain)
+        self.assertLess(chain.index("apt_locks_held"), chain.index("apt-get update"))
+
+    def test_the_timeout_is_configurable(self):
+        chain = us.build_update_chain(us.Config({"APT_LOCK_TIMEOUT": "7"}), ["system"])
+        self.assertIn("-ge 7", chain)
+        self.assertNotIn("-ge 120", chain)
+
+    def test_zero_disables_the_wait(self):
+        chain = us.build_update_chain(us.Config({"APT_LOCK_TIMEOUT": "0"}), ["system"])
+        self.assertNotIn("apt_locks_held", chain)
+
+    def test_only_the_system_module_waits(self):
+        chain = us.build_update_chain(us.Config({}), ["claude", "flutter"])
+        self.assertNotIn("apt_locks_held", chain)
+
+    def test_lock_timeout_parses_whole_seconds(self):
+        self.assertEqual(us.lock_timeout_seconds("120"), 120)
+        self.assertEqual(us.lock_timeout_seconds("0"), 0)
+        self.assertEqual(us.lock_timeout_seconds(" 7 "), 7)
+
+    def test_a_value_that_is_not_whole_seconds_is_rejected(self):
+        # Interpolated into the in-sandbox shell command, so anything but digits
+        # must never reach it.
+        for raw in ("soon", "-1", "1.5", "", "1; rm -rf /"):
+            with self.assertRaises(us.UsageError) as caught:
+                us.lock_timeout_seconds(raw)
+            self.assertIn("APT_LOCK_TIMEOUT must be a whole number of seconds",
+                          str(caught.exception))
+
+    def test_a_bad_lock_timeout_exits_2_before_the_first_query(self):
+        err = io.StringIO()
+        with mock.patch.dict(us.os.environ, {"APT_LOCK_TIMEOUT": "soon"}), mock.patch.object(
+            us, "sbx_run"
+        ) as query, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = us.main([])
+        self.assertEqual(rc, 2)
+        self.assertIn("APT_LOCK_TIMEOUT must be a whole number of seconds", err.getvalue())
+        query.assert_not_called()
 
 
 class QueryTimeoutTests(unittest.TestCase):

@@ -881,6 +881,14 @@ sandbox without the `flutter-sdk` kit still refreshes cleanly. A module whose co
 fails is reported and makes the sandbox count as failed, but it does not stop the
 modules after it.
 
+A stopped sandbox is started by the first `sbx exec`, and its own startup hook runs
+`apt-get update` in the background. That background apt holds
+`/var/lib/apt/lists/lock`, and apt fails immediately when the lists lock is held
+(`DPkg::Lock::Timeout` covers only dpkg's own locks). The `system` module therefore
+waits for the lock to clear before running apt — up to `APT_LOCK_TIMEOUT` (120
+seconds by default), after which it runs apt anyway and lets apt report the failure.
+The wait is visible in the sandbox output as `==> system: waiting for the apt lock`.
+
 `flutter upgrade` fetches the SDK's git remote from `github.com`, and Gradle's wrapper
 download redirects through GitHub to a release-asset host. The `flutter` and `flutter-sdk`
 profiles allow those hosts and, when applied, clear the legacy global and sandbox-local
@@ -921,6 +929,7 @@ Useful environment variables (all optional):
 | `SBX_TIMEOUT` | `120` | Seconds allowed per query call (`sbx ls`, `version`, `daemon status`). The script enforces it itself; a value that is not a positive number stops the run. |
 | `SBX_EXEC_FLAGS` | auto | Force the `sbx exec` flags instead of auto-detecting (`-ti` on a TTY, else `-i`). |
 | `SBX_LS_CMD` | – | Custom listing command; sandbox names on stdout. |
+| `APT_LOCK_TIMEOUT` | `120` | Seconds the `system` module waits for another apt/dpkg (e.g. the sandbox's own startup `apt-get update`) to release the apt lock; `0` disables the wait. Must be a whole number. |
 | `APT_CHAIN` | – | Override the in-sandbox command chain. |
 | `APT` | `apt-get` | Package manager (`apt-get` or `apt`). |
 | `SUDO` | `sudo` | Command prefix; use `sudo -n` to never prompt and fail fast instead. |

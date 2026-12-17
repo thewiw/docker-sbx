@@ -396,6 +396,41 @@ class GlobalPolicyTests(unittest.TestCase):
         self.assertNotIn("deny network github.com", rendered)
 
 
+class SbxTelemetryTests(unittest.TestCase):
+    """The CLI setting is the current switch; SBX_NO_TELEMETRY is only legacy."""
+
+    def setUp(self):
+        self._dry = install.DRY_RUN
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        install.DRY_RUN = self._dry
+
+    def test_sets_the_cli_setting(self):
+        install.DRY_RUN = False
+        with mock.patch.object(install, "run_sbx") as fake_run, contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            fake_run.return_value = mock.Mock(returncode=0)
+            install.disable_sbx_telemetry()
+        fake_run.assert_called_once_with(
+            ["settings", "set", "telemetry.disabled", "true"],
+            check=False,
+            capture=True,
+        )
+
+    def test_failure_warns_and_does_not_abort(self):
+        # An older sbx without `settings` must not fail an otherwise complete install.
+        install.DRY_RUN = False
+        with mock.patch.object(
+            install, "run_sbx", return_value=mock.Mock(returncode=1)
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ) as err:
+            install.disable_sbx_telemetry()
+        self.assertIn("could not disable sbx telemetry", err.getvalue())
+
+
 class AdminGateInMainTests(unittest.TestCase):
     """--dry-run changes nothing, so main() must not gate it behind privilege."""
 
@@ -411,9 +446,11 @@ class AdminGateInMainTests(unittest.TestCase):
             install, "detect_platform", return_value=install.WINDOWS
         ), mock.patch.object(install, "install_or_update_docker"), mock.patch.object(
             install, "install_sbx"
-        ), mock.patch.object(install, "sbx_login"), mock.patch.object(
-            install, "setup_sbx_policy"
-        ), mock.patch.object(install, "setup_env"):
+        ), mock.patch.object(install, "disable_sbx_telemetry"), mock.patch.object(
+            install, "sbx_login"
+        ), mock.patch.object(install, "setup_sbx_policy"), mock.patch.object(
+            install, "setup_env"
+        ), mock.patch.object(install, "restart_sbx_daemon"):
             with contextlib.redirect_stdout(io.StringIO()):
                 code = install.main(argv)
         return code, gate

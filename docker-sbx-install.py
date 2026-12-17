@@ -762,6 +762,34 @@ def enable_hypervisor_platform() -> None:
     warn("restart Windows before starting a local sandbox")
 
 
+def disable_sbx_telemetry() -> None:
+    """Turn off sbx's own telemetry through its CLI setting.
+
+    SBX_NO_TELEMETRY is still persisted by setup_env() for older CLIs and for
+    tooling that reads it, but current sbx releases take this from `sbx
+    settings`, so the variable alone no longer suppresses it. Not fatal: a CLI
+    too old to know the subcommand must not fail an otherwise complete install.
+    """
+    proc = run_sbx(
+        ["settings", "set", "telemetry.disabled", "true"],
+        check=False,
+        capture=True,
+    )
+    if proc.returncode != 0:
+        warn("could not disable sbx telemetry with 'sbx settings set telemetry.disabled true'")
+
+
+def restart_sbx_daemon() -> None:
+    """Restart the sbx daemon so the new settings and policy take effect now.
+
+    Not fatal: a daemon that refuses to restart does not undo the installation;
+    it just means the changes wait for the next start.
+    """
+    proc = run_sbx(["daemon", "restart"], check=False)
+    if proc.returncode != 0:
+        warn("could not restart the sbx daemon with 'sbx daemon restart'")
+
+
 def sbx_login() -> None:
     # Interactive OAuth: it opens a browser, so it needs a real terminal. Failure
     # is not fatal here - no sandbox can be created without a login, but the
@@ -843,6 +871,8 @@ def env_values():
     # C.utf8 is a Linux locale name; macOS spells it C.UTF-8. On Windows these
     # only matter when the host is reached from WSL, but set them for parity.
     locale = "C.UTF-8" if PLATFORM == MACOS else "C.utf8"
+    # SBX_NO_TELEMETRY is kept for older CLIs; current sbx reads
+    # telemetry.disabled via `sbx settings` (see disable_sbx_telemetry).
     return (("SBX_NO_TELEMETRY", "1"), ("LANG", locale), ("LC_ALL", locale))
 
 
@@ -912,9 +942,13 @@ def main(argv=None) -> int:
         require_admin()
     install_or_update_docker()
     install_sbx()
+    # Before login and policy, so those steps already run with it off.
+    disable_sbx_telemetry()
     sbx_login()
     setup_sbx_policy()
     setup_env()
+    # Last step: pick up the telemetry setting and the global policy.
+    restart_sbx_daemon()
 
     banner(
         "Installation should be done, it is recommended to logout/login "
